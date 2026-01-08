@@ -1,0 +1,1070 @@
+---
+title: "EAS-508 — Team-005: US Accidents Severity Modeling (March 2023)"
+author: "Team-005"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+This document consolidates the project code (originally split across multiple `.R` files) into a single **R Markdown** workflow.
+It is organized into the same parts you shared (01 → 07), with brief explanations before each code block.
+
+> **Important:** The only code edits made are **path-related**, to keep the project portable (e.g., in a zip folder).  
+> Place this `.Rmd` in the **project root folder** that contains `Dataset/`, `data_generated/`, `outputs/`, and `models/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# 0. Project paths + package setup
+
+We define project folders **relative to the current working directory**.  
+If you open this project in RStudio and knit from the project root, it should run without needing to change paths.
+
+```{r paths}
+BASE_DIR <- getwd()
+
+DATA_DIR  <- file.path(BASE_DIR, "Dataset")
+GEN_DIR   <- file.path(BASE_DIR, "data_generated")
+OUT_DIR   <- file.path(BASE_DIR, "outputs")
+PLOT_DIR  <- file.path(OUT_DIR, "plots")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+MODEL_DIR <- file.path(BASE_DIR, "models")
+
+dir.create(GEN_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(PLOT_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(MODEL_DIR, recursive = TRUE, showWarnings = FALSE)
+```
+
+Next we install/load all packages used anywhere in the pipeline (so libraries don’t have to be repeated in every section).
+
+```{r packages}
+pkgs <- c(
+  "data.table","dplyr","tibble","lubridate","ggplot2","stringr",
+  "caret","randomForest","xgboost","ranger","e1071","gbm",
+  "smotefamily","lime","iml","shapviz","cluster","factoextra",
+  "nnet","glmnet"
+)
+
+miss <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(miss) > 0) install.packages(miss)
+
+library(data.table)
+library(dplyr)
+library(tibble)
+library(lubridate)
+library(ggplot2)
+library(stringr)
+library(caret)
+library(randomForest)
+library(xgboost)
+library(ranger)
+library(e1071)
+library(gbm)
+library(smotefamily)
+library(lime)
+library(iml)
+library(shapviz)
+library(cluster)
+library(factoextra)
+library(nnet)
+library(glmnet)
+```
+
+---
+
+# Part 01 – Loading and Cleaning
+
+This step loads the raw accident dataset and performs basic cleaning:
+- remove rows missing `Severity` or `Start_Time`
+- parse timestamps
+- sample up to 300,000 rows for faster iteration
+- save `accidents_clean.rds` and `accidents_sample_300k.rds`
+
+```{r part01_loading_cleaning}
+## Project EAS-508
+# Team-005
+# Part 01 – Loading and Cleaning
+# This part loads the raw accident dataset and performs basic data cleaning.
+# The cleaned and sampled data is saved for use in later stages of the project.
+
+BASE_DIR<-getwd()
+
+DATA_DIR<-file.path(BASE_DIR,"Dataset")
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+PLOT_DIR<-file.path(OUT_DIR,"plots")
+TAB_DIR<-file.path(OUT_DIR,"tables")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+dir.create(GEN_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(PLOT_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(TAB_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(MODEL_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_path<-file.path(DATA_DIR,"US_Accidents_March23.csv")
+
+acc_raw<-fread(data_path)
+acc_raw<-as_tibble(acc_raw)
+
+dim(acc_raw)
+head(acc_raw)
+
+acc_clean<-acc_raw%>%filter(!is.na(Severity),!is.na(Start_Time))
+
+acc_clean<-acc_clean%>%
+  mutate(Severity=factor(Severity,levels=sort(unique(Severity)),ordered=TRUE))
+
+if("Start_Time"%in%names(acc_clean)){
+  acc_clean<-acc_clean%>%mutate(Start_Time=ymd_hms(Start_Time,quiet=TRUE))%>%filter(!is.na(Start_Time))
+}
+if("End_Time"%in%names(acc_clean)){
+  acc_clean<-acc_clean%>%mutate(End_Time=ymd_hms(End_Time,quiet=TRUE))
+}
+
+set.seed(508)
+n_target<-300000
+samp_size<-min(n_target,nrow(acc_clean))
+acc_sample<-acc_clean%>%slice_sample(n=samp_size)
+
+dim(acc_sample)
+
+saveRDS(acc_clean,file.path(GEN_DIR,"accidents_clean.rds"))
+saveRDS(acc_sample,file.path(GEN_DIR,"accidents_sample_300k.rds"))
+```
+
+---
+
+# Part 02 – Feature Engineering
+
+This step creates additional features from:
+- date/time fields (hour, weekday, season, weekend, rush hour)
+- weather-related fields (if present)
+- road type (regex from street name)
+- infrastructure flags (junction/signal/crossing)
+- geographic clustering via k-means on latitude/longitude (if present)
+
+```{r part02_feature_engineering}
+## Project EAS-508
+# Team-005
+# Part 02 – Feature Engineering
+# This part creates new features from the cleaned accident data.
+# The engineered features help capture important patterns for modeling.
+
+BASE_DIR<-getwd()
+DATA_DIR<-file.path(BASE_DIR,"Dataset")
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+PLOT_DIR<-file.path(OUT_DIR,"plots")
+TAB_DIR<-file.path(OUT_DIR,"tables")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+dir.create(GEN_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(PLOT_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(TAB_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(MODEL_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_path_sample<-file.path(GEN_DIR,"accidents_sample_300k.rds")
+acc<-readRDS(data_path_sample)
+
+acc<-acc%>%mutate(
+  year=year(Start_Time),
+  month=month(Start_Time),
+  day=day(Start_Time),
+  hour=hour(Start_Time),
+  weekday=wday(Start_Time,label=TRUE),
+  is_weekend=ifelse(weekday%in%c("Sat","Sun"),1,0),
+  season=case_when(
+    month%in%c(12,1,2)~"Winter",
+    month%in%c(3,4,5)~"Spring",
+    month%in%c(6,7,8)~"Summer",
+    TRUE~"Autumn"
+  ),
+  rush_hour=ifelse(hour%in%c(7,8,9,16,17,18),1,0)
+)
+
+if("Temperature(F)"%in%names(acc)){
+  acc<-acc%>%mutate(temp_bin=cut(`Temperature(F)`,breaks=4,labels=FALSE))
+}
+if("Visibility(mi)"%in%names(acc)){
+  acc<-acc%>%mutate(vis_low=ifelse(`Visibility(mi)`<3,1,0))
+}
+if("Wind_Speed(mph)"%in%names(acc)){
+  acc<-acc%>%mutate(wind_bin=cut(`Wind_Speed(mph)`,breaks=4,labels=FALSE))
+}
+if("Precipitation(in)"%in%names(acc)){
+  acc<-acc%>%mutate(precip_flag=ifelse(`Precipitation(in)`>0,1,0))
+}
+
+if(!("temp_bin"%in%names(acc)))acc$temp_bin<-NA
+if(!("vis_low"%in%names(acc)))acc$vis_low<-0
+if(!("wind_bin"%in%names(acc)))acc$wind_bin<-NA
+if(!("precip_flag"%in%names(acc)))acc$precip_flag<-0
+
+acc<-acc%>%mutate(
+  vis_precip=vis_low*precip_flag,
+  vis_rush=vis_low*rush_hour,
+  precip_rush=precip_flag*rush_hour,
+  wind_vis=as.numeric(wind_bin)*vis_low,
+  wind_precip=as.numeric(wind_bin)*precip_flag
+)
+
+if("Street"%in%names(acc)){
+  acc<-acc%>%mutate(
+    road_type=case_when(
+      str_detect(Street,"Hwy|Highway|HWY|Interstate|I-|Route")~"Highway",
+      str_detect(Street,"St|Street|Rd|Road|Ave|Avenue|Blvd|Drive|Dr")~"Local",
+      TRUE~"Other"
+    )
+  )
+}
+
+if("Junction"%in%names(acc)){
+  acc<-acc%>%mutate(has_junction=ifelse(Junction==TRUE,1,0))
+}
+if("Traffic_Signal"%in%names(acc)){
+  acc<-acc%>%mutate(has_signal=ifelse(Traffic_Signal==TRUE,1,0))
+}
+if("Crossing"%in%names(acc)){
+  acc<-acc%>%mutate(has_crossing=ifelse(Crossing==TRUE,1,0))
+}
+
+if(all(c("Start_Lat","Start_Lng")%in%names(acc))){
+  geo_data<-acc%>%select(Start_Lat,Start_Lng)
+  set.seed(508)
+  k<-12
+  geo_cluster<-kmeans(geo_data,centers=k,nstart=20)
+  acc$region_cluster<-as.factor(geo_cluster$cluster)
+}
+
+saveRDS(acc,file.path(GEN_DIR,"accidents_processed_features.rds"))
+```
+
+---
+
+# Part 03 – Exploratory Data Analysis
+
+This section produces plots (saved under `outputs/plots/`) for:
+- severity distribution
+- accidents by hour / weekday / month
+- rush hour vs non-rush hour counts
+- optional weather and region plots (if fields exist)
+- correlation heatmap for numeric variables
+
+```{r part03_eda}
+## Project EAS-508
+# Team-005
+# Part 03 – Exploratory Data Analysis
+# This part explores accident patterns using visualizations and summaries.
+# The observations help guide further modeling decisions.
+
+BASE_DIR<-getwd()
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+PLOT_DIR<-file.path(OUT_DIR,"plots")
+
+dir.create(PLOT_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_feat_path<-file.path(GEN_DIR,"accidents_processed_features.rds")
+acc<-readRDS(data_feat_path)
+
+p1<-ggplot(acc,aes(x=Severity))+geom_bar(fill="steelblue")+ggtitle("Severity Distribution")
+print(p1)
+ggsave(file.path(PLOT_DIR,"03_severity_distribution.png"),p1,width=8,height=5,dpi=200)
+
+p2<-ggplot(acc,aes(x=hour))+geom_bar(fill="tomato")+ggtitle("Accidents by Hour of Day")
+print(p2)
+ggsave(file.path(PLOT_DIR,"03_accidents_by_hour.png"),p2,width=8,height=5,dpi=200)
+
+p3<-ggplot(acc,aes(x=weekday))+geom_bar(fill="darkgreen")+ggtitle("Accidents by Day of Week")
+print(p3)
+ggsave(file.path(PLOT_DIR,"03_accidents_by_weekday.png"),p3,width=8,height=5,dpi=200)
+
+p4<-ggplot(acc,aes(x=month))+geom_bar(fill="purple")+ggtitle("Accidents by Month")
+print(p4)
+ggsave(file.path(PLOT_DIR,"03_accidents_by_month.png"),p4,width=8,height=5,dpi=200)
+
+p5<-ggplot(acc,aes(x=factor(rush_hour)))+geom_bar(fill="brown")+ggtitle("Rush Hour vs Accident Count")
+print(p5)
+ggsave(file.path(PLOT_DIR,"03_rush_hour.png"),p5,width=8,height=5,dpi=200)
+
+if("temp_bin"%in%names(acc)){
+  p6<-ggplot(acc,aes(x=temp_bin))+geom_bar(fill="darkcyan")+ggtitle("Temperature Bins vs Accident Count")
+  print(p6)
+  ggsave(file.path(PLOT_DIR,"03_temp_bins.png"),p6,width=8,height=5,dpi=200)
+}
+
+if("vis_low"%in%names(acc)){
+  p7<-ggplot(acc,aes(x=factor(vis_low)))+geom_bar(fill="gray40")+ggtitle("Low Visibility Indicator vs Accident Count")
+  print(p7)
+  ggsave(file.path(PLOT_DIR,"03_low_visibility.png"),p7,width=8,height=5,dpi=200)
+}
+
+if("wind_bin"%in%names(acc)){
+  p8<-ggplot(acc,aes(x=wind_bin))+geom_bar(fill="darkorange")+ggtitle("Wind Speed Bins vs Accident Count")
+  print(p8)
+  ggsave(file.path(PLOT_DIR,"03_wind_bins.png"),p8,width=8,height=5,dpi=200)
+}
+
+if("precip_flag"%in%names(acc)){
+  p9<-ggplot(acc,aes(x=factor(precip_flag)))+geom_bar(fill="slateblue")+ggtitle("Precipitation Flag vs Accident Count")
+  print(p9)
+  ggsave(file.path(PLOT_DIR,"03_precip_flag.png"),p9,width=8,height=5,dpi=200)
+}
+
+if("region_cluster"%in%names(acc)){
+  p10<-ggplot(acc,aes(x=region_cluster))+geom_bar(fill="black")+ggtitle("Accidents by K-means Region Cluster")
+  print(p10)
+  ggsave(file.path(PLOT_DIR,"03_region_cluster.png"),p10,width=9,height=5,dpi=200)
+}
+
+num_cols<-sapply(acc,is.numeric)
+acc_num<-acc[,num_cols]
+
+if(ncol(acc_num)>1){
+  cor_mat<-cor(acc_num,use="pairwise.complete.obs")
+  corr_df<-as.data.frame(as.table(cor_mat))
+
+  p11<-ggplot(corr_df,aes(Var1,Var2,fill=Freq))+
+    geom_tile()+
+    scale_fill_gradient2(low="blue",high="red",mid="white")+
+    theme(axis.text.x=element_text(angle=90,hjust=1))+
+    ggtitle("Correlation Heatmap (Numeric Variables)")
+
+  print(p11)
+  ggsave(file.path(PLOT_DIR,"03_correlation_heatmap.png"),p11,width=10,height=8,dpi=200)
+}
+```
+
+---
+
+# Part 04 – Model Training (Baseline Models)
+
+This part:
+- selects candidate predictors
+- splits train/test
+- applies SMOTE on training data (after numeric encoding of factors/characters)
+- trains **Random Forest** and **Ranger**
+- writes accuracy + confusion matrices to `outputs/tables/`
+- saves models to `models/`
+
+```{r part04_baseline_models}
+## Project EAS-508
+# Team-005
+# Part 04 – Model Training
+# This part trains classification models after handling class imbalance.
+# Model performance is evaluated using accuracy and confusion matrices.
+
+BASE_DIR<-getwd()
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+TAB_DIR<-file.path(OUT_DIR,"tables")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+dir.create(TAB_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(MODEL_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_feat_path<-file.path(GEN_DIR,"accidents_processed_features.rds")
+acc<-readRDS(data_feat_path)
+
+candidate_vars<-c(
+  "Severity",
+  "hour","month","is_weekend","rush_hour",
+  "temp_bin","vis_low","wind_bin","precip_flag",
+  "has_junction","has_signal","has_crossing",
+  "road_type","region_cluster",
+  "Start_Lat","Start_Lng"
+)
+
+vars_avail<-intersect(candidate_vars,names(acc))
+model_df<-acc%>%select(all_of(vars_avail))%>%na.omit()
+model_df$Severity<-as.factor(model_df$Severity)
+
+set.seed(508)
+idx<-createDataPartition(model_df$Severity,p=0.7,list=FALSE)
+train_df<-model_df[idx,]
+test_df<-model_df[-idx,]
+
+train_smote_df<-train_df
+for(col in names(train_smote_df)){
+  if(col!="Severity"){
+    if(is.factor(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(train_smote_df[[col]])
+    if(is.character(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(as.factor(train_smote_df[[col]]))
+  }
+}
+
+train_x<-train_smote_df%>%select(-Severity)
+train_y<-train_smote_df$Severity
+
+set.seed(508)
+smote_out<-SMOTE(X=train_x,target=train_y,K=5)
+train_smote<-smote_out$data
+
+if("class"%in%names(train_smote)){
+  train_smote$Severity<-as.factor(train_smote$class)
+  train_smote$class<-NULL
+}
+
+test_model_df<-test_df
+for(col in names(test_model_df)){
+  if(col!="Severity"){
+    if(is.factor(test_model_df[[col]]))test_model_df[[col]]<-as.numeric(test_model_df[[col]])
+    if(is.character(test_model_df[[col]]))test_model_df[[col]]<-as.numeric(as.factor(test_model_df[[col]]))
+  }
+}
+
+set.seed(508)
+rf_model<-randomForest(Severity~.,data=train_smote,ntree=200)
+rf_pred<-predict(rf_model,newdata=test_model_df)
+rf_cm<-confusionMatrix(rf_pred,test_model_df$Severity)
+
+set.seed(508)
+ranger_model<-ranger(Severity~.,data=train_smote,num.trees=300,importance="impurity")
+ranger_pred<-predict(ranger_model,data=test_model_df)$predictions
+ranger_cm<-confusionMatrix(ranger_pred,test_model_df$Severity)
+
+rf_acc<-as.numeric(rf_cm$overall["Accuracy"])
+ranger_acc<-as.numeric(ranger_cm$overall["Accuracy"])
+
+saveRDS(rf_model,file.path(MODEL_DIR,"04_rf_model.rds"))
+saveRDS(ranger_model,file.path(MODEL_DIR,"04_ranger_model.rds"))
+
+metrics<-data.frame(model=c("randomForest","ranger"),accuracy=c(rf_acc,ranger_acc))
+write.csv(metrics,file.path(TAB_DIR,"04_model_accuracy.csv"),row.names=FALSE)
+
+write.csv(as.data.frame(rf_cm$table),file.path(TAB_DIR,"04_rf_confusion_matrix.csv"),row.names=FALSE)
+write.csv(as.data.frame(ranger_cm$table),file.path(TAB_DIR,"04_ranger_confusion_matrix.csv"),row.names=FALSE)
+
+cat("Random Forest Accuracy:",rf_acc,"\n")
+cat("Ranger Accuracy:",ranger_acc,"\n")
+```
+
+---
+
+# Part 04b – Advanced Models
+
+Trains multiple additional models after SMOTE balancing:
+- XGBoost
+- GBM
+- Naive Bayes
+- SVM (trained on a subset)
+
+```{r part04b_advanced_models}
+## Project EAS-508
+# Team-005
+# Part 04b – Advanced Models
+# This part trains multiple advanced models (XGBoost, GBM, Naive Bayes, SVM) after balancing classes using SMOTE.
+# Model accuracy is compared and the trained models + results are saved for later use.
+
+BASE_DIR<-getwd()
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+TAB_DIR<-file.path(OUT_DIR,"tables")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+dir.create(TAB_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(MODEL_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_feat_path<-file.path(GEN_DIR,"accidents_processed_features.rds")
+acc<-readRDS(data_feat_path)
+
+candidate_vars<-c(
+  "Severity",
+  "hour","month","is_weekend","rush_hour",
+  "temp_bin","vis_low","wind_bin","precip_flag",
+  "has_junction","has_signal","has_crossing",
+  "road_type","region_cluster",
+  "Start_Lat","Start_Lng"
+)
+
+vars_avail<-intersect(candidate_vars,names(acc))
+model_df<-acc%>%select(all_of(vars_avail))%>%na.omit()
+model_df$Severity<-as.factor(model_df$Severity)
+
+set.seed(508)
+idx<-createDataPartition(model_df$Severity,p=0.7,list=FALSE)
+train_df<-model_df[idx,]
+test_df<-model_df[-idx,]
+
+train_smote_df<-train_df
+for(col in names(train_smote_df)){
+  if(col!="Severity"){
+    if(is.factor(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(train_smote_df[[col]])
+    if(is.character(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(as.factor(train_smote_df[[col]]))
+  }
+}
+
+test_model_df<-test_df
+for(col in names(test_model_df)){
+  if(col!="Severity"){
+    if(is.factor(test_model_df[[col]]))test_model_df[[col]]<-as.numeric(test_model_df[[col]])
+    if(is.character(test_model_df[[col]]))test_model_df[[col]]<-as.numeric(as.factor(test_model_df[[col]]))
+  }
+}
+
+train_x<-train_smote_df%>%select(-Severity)
+train_y<-train_smote_df$Severity
+
+set.seed(508)
+smote_out<-SMOTE(X=train_x,target=train_y,K=5)
+train_smote<-smote_out$data
+
+if("class"%in%names(train_smote)){
+  train_smote$Severity<-as.factor(train_smote$class)
+  train_smote$class<-NULL
+}
+
+x_train<-as.matrix(train_smote%>%select(-Severity))
+y_train<-as.numeric(train_smote$Severity)-1
+
+x_test<-as.matrix(test_model_df%>%select(-Severity))
+y_test<-test_model_df$Severity
+
+set.seed(508)
+xgb_model<-xgb.train(
+  params=list(
+    objective="multi:softmax",
+    num_class=length(levels(train_smote$Severity)),
+    max_depth=6,
+    eta=0.2
+  ),
+  data=xgb.DMatrix(x_train,label=y_train),
+  nrounds=150,
+  verbose=0
+)
+
+xgb_pred_raw<-predict(xgb_model,xgb.DMatrix(x_test))
+xgb_pred<-factor(
+  xgb_pred_raw+1,
+  levels=1:length(levels(y_test)),
+  labels=levels(y_test)
+)
+
+xgb_cm<-confusionMatrix(xgb_pred,y_test)
+
+set.seed(508)
+gbm_model<-gbm(
+  formula=as.numeric(Severity)~.,
+  data=train_smote,
+  distribution="multinomial",
+  n.trees=200,
+  interaction.depth=3,
+  shrinkage=0.05,
+  n.minobsinnode=10,
+  verbose=FALSE
+)
+
+gbm_pred_raw<-predict(gbm_model,newdata=test_model_df,n.trees=200,type="response")
+gbm_pred<-factor(apply(gbm_pred_raw,1,which.max),levels=1:length(levels(y_test)),labels=levels(y_test))
+gbm_cm<-confusionMatrix(gbm_pred,y_test)
+
+set.seed(508)
+nb_model<-naiveBayes(Severity~.,data=train_smote)
+nb_pred<-predict(nb_model,newdata=test_model_df)
+nb_cm<-confusionMatrix(nb_pred,y_test)
+
+set.seed(508)
+svm_subset<-train_smote%>%slice_sample(n=10000)
+svm_x<-svm_subset%>%select(-Severity)
+svm_y<-svm_subset$Severity
+
+nzv<-nearZeroVar(svm_x)
+if(length(nzv)>0)svm_x<-svm_x[,-nzv]
+
+svm_train<-cbind(svm_x,Severity=svm_y)
+
+svm_model<-svm(Severity~.,data=svm_train,kernel="linear",cost=1)
+
+test_svm_x<-test_model_df%>%select(-Severity)
+if(length(nzv)>0)test_svm_x<-test_svm_x[,-nzv]
+
+test_svm_df<-cbind(test_svm_x,Severity=y_test)
+svm_pred<-predict(svm_model,newdata=test_svm_df)
+svm_cm<-confusionMatrix(svm_pred,y_test)
+
+saveRDS(xgb_model,file.path(MODEL_DIR,"04b_xgboost_model.rds"))
+saveRDS(gbm_model,file.path(MODEL_DIR,"04b_gbm_model.rds"))
+saveRDS(nb_model,file.path(MODEL_DIR,"04b_naive_bayes_model.rds"))
+saveRDS(svm_model,file.path(MODEL_DIR,"04b_svm_model.rds"))
+
+acc_results<-data.frame(
+  Model=c("XGBoost","GBM","Naive Bayes","SVM"),
+  Accuracy=c(
+    as.numeric(xgb_cm$overall["Accuracy"]),
+    as.numeric(gbm_cm$overall["Accuracy"]),
+    as.numeric(nb_cm$overall["Accuracy"]),
+    as.numeric(svm_cm$overall["Accuracy"])
+  )
+)
+
+write.csv(acc_results,file.path(TAB_DIR,"04b_advanced_model_accuracy.csv"),row.names=FALSE)
+
+acc_results
+```
+
+---
+
+# Part 04c – Logistic Regression (Binary Severity)
+
+Here severity is converted to a binary label:
+- 0 = low severity (1–2)
+- 1 = high severity (3–4)
+
+Then a logistic regression model is trained and evaluated.
+
+```{r part04c_logistic_binary}
+## Project EAS-508
+# Team-005
+# Part 04c – Logistic Regression (Binary Severity)
+# This part converts severity into a binary label (low vs high) and trains a logistic regression model.
+# Model performance is evaluated using confusion matrix and accuracy, and the results are saved.
+
+BASE_DIR<-getwd()
+GEN_DIR<-file.path(BASE_DIR,"data_generated")
+OUT_DIR<-file.path(BASE_DIR,"outputs")
+TAB_DIR<-file.path(OUT_DIR,"tables")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+dir.create(TAB_DIR,recursive=TRUE,showWarnings=FALSE)
+dir.create(MODEL_DIR,recursive=TRUE,showWarnings=FALSE)
+
+data_feat_path<-file.path(GEN_DIR,"accidents_processed_features.rds")
+acc<-readRDS(data_feat_path)
+
+acc$Severity_bin<-ifelse(acc$Severity%in%c(3,4),1,0)
+acc$Severity_bin<-as.factor(acc$Severity_bin)
+
+candidate_vars<-c(
+  "Severity_bin",
+  "hour","month","is_weekend","rush_hour",
+  "temp_bin","vis_low","wind_bin","precip_flag",
+  "has_junction","has_signal","has_crossing",
+  "road_type","region_cluster",
+  "Start_Lat","Start_Lng"
+)
+
+vars_avail<-intersect(candidate_vars,names(acc))
+model_df<-acc%>%select(all_of(vars_avail))%>%na.omit()
+
+for(col in names(model_df)){
+  if(col!="Severity_bin"){
+    if(is.factor(model_df[[col]]))model_df[[col]]<-as.numeric(model_df[[col]])
+    if(is.character(model_df[[col]]))model_df[[col]]<-as.numeric(as.factor(model_df[[col]]))
+  }
+}
+
+set.seed(508)
+idx<-createDataPartition(model_df$Severity_bin,p=0.7,list=FALSE)
+train_df<-model_df[idx,]
+test_df<-model_df[-idx,]
+
+logit_model<-glm(Severity_bin~.,data=train_df,family=binomial)
+print(summary(logit_model))
+
+logit_prob<-predict(logit_model,newdata=test_df,type="response")
+logit_pred<-ifelse(logit_prob>0.5,1,0)
+logit_pred<-as.factor(logit_pred)
+
+logit_cm<-confusionMatrix(logit_pred,test_df$Severity_bin)
+logit_acc<-as.numeric(logit_cm$overall["Accuracy"])
+
+saveRDS(logit_model,file.path(MODEL_DIR,"04c_logistic_model.rds"))
+write.csv(as.data.frame(logit_cm$table),file.path(TAB_DIR,"04c_logit_confusion_matrix.csv"),row.names=FALSE)
+write.csv(data.frame(model="logistic_regression",accuracy=logit_acc),
+          file.path(TAB_DIR,"04c_logit_accuracy.csv"),row.names=FALSE)
+
+logit_cm
+logit_acc
+```
+
+---
+
+# Part 05 – Model Explainability (SHAP One-vs-All)
+
+This section:
+- re-balances training data with SMOTE
+- trains *one-vs-all* binary XGBoost models per severity class
+- produces SHAP importance / dependence / waterfall plots per class (saved as PDFs)
+
+```{r part05_shap_one_vs_all}
+## Project EAS-508
+# Team-005
+# Part 05 – Model Explainability
+# This part explains model predictions using SHAP analysis.
+# Feature contributions are analyzed for different severity levels.
+
+BASE_DIR<-getwd()
+DATA_DIR<-file.path(BASE_DIR,"data_generated")
+PLOT_DIR<-file.path(BASE_DIR,"outputs","plots","shap_one_vs_all")
+dir.create(PLOT_DIR,recursive=TRUE,showWarnings=FALSE)
+
+acc<-readRDS(file.path(DATA_DIR,"accidents_processed_features.rds"))
+
+train_features<-c(
+  "hour","month","is_weekend","rush_hour",
+  "temp_bin","vis_low","wind_bin","precip_flag",
+  "has_junction","has_signal","has_crossing",
+  "road_type","region_cluster",
+  "Start_Lat","Start_Lng"
+)
+
+model_df<-acc%>%select(Severity,all_of(train_features))%>%na.omit()
+model_df$Severity<-as.factor(model_df$Severity)
+
+for(col in train_features){
+  x<-model_df[[col]]
+  if(is.factor(x))x<-as.numeric(x)
+  if(is.character(x))x<-as.numeric(as.factor(x))
+  if(is.logical(x))x<-as.numeric(x)
+  model_df[[col]]<-x
+}
+
+set.seed(508)
+idx<-createDataPartition(model_df$Severity,p=0.7,list=FALSE)
+train_df<-model_df[idx,]
+test_model_df<-model_df[-idx,]
+
+train_smote_df<-train_df
+for(col in names(train_smote_df)){
+  if(col!="Severity"){
+    if(is.factor(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(train_smote_df[[col]])
+    if(is.character(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(as.factor(train_smote_df[[col]]))
+    if(is.logical(train_smote_df[[col]]))train_smote_df[[col]]<-as.numeric(train_smote_df[[col]])
+  }
+}
+
+train_x<-train_smote_df%>%select(-Severity)
+train_y<-train_smote_df$Severity
+
+set.seed(508)
+smote_out<-SMOTE(X=train_x,target=train_y,K=5)
+train_smote<-smote_out$data
+
+if("class"%in%names(train_smote)){
+  train_smote$Severity<-as.factor(train_smote$class)
+  train_smote$class<-NULL
+}
+
+x_train<-as.matrix(train_smote%>%select(-Severity))
+y_train_multi<-train_smote$Severity
+
+x_test<-as.matrix(test_model_df%>%select(-Severity))
+y_test_multi<-test_model_df$Severity
+
+classes<-sort(unique(y_train_multi))
+
+train_binary_shap<-function(class_label){
+
+  cat("\n----------------------------------------\n")
+  cat("Training binary model for Class:",class_label,"\n")
+  cat("----------------------------------------\n")
+
+  y_train_bin<-ifelse(y_train_multi==class_label,1,0)
+  dtrain<-xgb.DMatrix(data=x_train,label=y_train_bin)
+
+  params<-list(
+    objective="binary:logistic",
+    eval_metric="logloss",
+    max_depth=6,
+    eta=0.2,
+    subsample=0.8,
+    colsample_bytree=0.8
+  )
+
+  set.seed(508)
+  model_bin<-xgb.train(params=params,data=dtrain,nrounds=120,verbose=0)
+
+  shap_raw<-predict(model_bin,x_test,predcontrib=TRUE)
+
+  num_rows<-nrow(x_test)
+  num_cols<-ncol(x_test)+1
+
+  shap_mat<-matrix(as.numeric(shap_raw),nrow=num_rows,byrow=TRUE)
+  shap_values<-shap_mat[,-num_cols]
+  colnames(shap_values)<-colnames(x_test)
+
+  sv<-shapviz(shap_values,X=as.data.frame(x_test),feature_names=colnames(x_test))
+
+  pdf(file.path(PLOT_DIR,paste0("shap_importance_class_",class_label,".pdf")),8,6)
+  sv_importance(sv)
+  dev.off()
+
+  top4<-colnames(x_test)[1:4]
+  pdf(file.path(PLOT_DIR,paste0("shap_dependence_class_",class_label,".pdf")),12,10)
+  par(mfrow=c(2,2))
+  for(f in top4)sv_dependence(sv,f)
+  dev.off()
+
+  i<-sample(1:nrow(x_test),1)
+  pdf(file.path(PLOT_DIR,paste0("shap_waterfall_class_",class_label,".pdf")),8,6)
+  sv_waterfall(sv,row=i)
+  dev.off()
+
+  cat("Completed SHAP for Class:",class_label,"\n")
+}
+
+for(cls in classes)train_binary_shap(cls)
+
+cat("\n\nSHAP generation complete for ALL classes!\n")
+cat("PDF files saved in:\n",PLOT_DIR,"\n")
+```
+
+---
+
+# Part 06 – Hyperparameter Tuning (Random Search for XGBoost)
+
+This performs a random search over XGBoost hyperparameters and trains a final tuned model.
+It uses `train_smote` and `test_model_df` created earlier (Part 05).
+
+```{r part06_xgb_tuning}
+## Project EAS-508
+# Team-005
+# Part 06 – Hyperparameter Tuning
+# This part improves model performance through hyperparameter tuning.
+# The best parameter combination is selected using validation results.
+
+cat("Loading processed training + testing data...\n")
+
+train<-train_smote
+test<-test_model_df
+
+x_train<-as.matrix(train%>%select(-Severity))
+y_train<-as.numeric(train$Severity)-1
+
+x_test<-as.matrix(test%>%select(-Severity))
+y_test<-as.numeric(test$Severity)-1
+
+dtrain<-xgb.DMatrix(data=x_train,label=y_train)
+dtest<-xgb.DMatrix(data=x_test,label=y_test)
+
+cat("Starting Random Search Tuning...\n")
+
+set.seed(508)
+n_trials<-25
+
+results<-data.frame(
+  max_depth=numeric(),
+  eta=numeric(),
+  gamma=numeric(),
+  min_child_weight=numeric(),
+  subsample=numeric(),
+  colsample_bytree=numeric(),
+  nrounds=numeric(),
+  accuracy=numeric()
+)
+
+for(i in 1:n_trials){
+
+  cat("Trial:",i,"/",n_trials,"\n")
+
+  params<-list(
+    objective="multi:softmax",
+    num_class=length(unique(y_train)),
+    max_depth=sample(4:12,1),
+    eta=runif(1,0.03,0.3),
+    gamma=runif(1,0,5),
+    min_child_weight=sample(1:12,1),
+    subsample=runif(1,0.5,1.0),
+    colsample_bytree=runif(1,0.5,1.0),
+    eval_metric="merror"
+  )
+
+  nrounds<-sample(seq(70,300,by=10),1)
+
+  model<-xgb.train(
+    params=params,
+    data=dtrain,
+    nrounds=nrounds,
+    verbose=0
+  )
+
+  preds<-predict(model,x_test)
+  acc<-mean(preds==y_test)
+
+  results<-rbind(
+    results,
+    data.frame(
+      max_depth=params$max_depth,
+      eta=params$eta,
+      gamma=params$gamma,
+      min_child_weight=params$min_child_weight,
+      subsample=params$subsample,
+      colsample_bytree=params$colsample_bytree,
+      nrounds=nrounds,
+      accuracy=acc
+    )
+  )
+}
+
+cat("\nRandom Search Complete!\n")
+
+best_row<-results[which.max(results$accuracy),]
+cat("Best accuracy found:",best_row$accuracy,"\n\n")
+print(best_row)
+
+cat("\nTraining final model with best parameters...\n")
+
+best_params<-list(
+  objective="multi:softmax",
+  num_class=length(unique(y_train)),
+  max_depth=best_row$max_depth,
+  eta=best_row$eta,
+  gamma=best_row$gamma,
+  min_child_weight=best_row$min_child_weight,
+  subsample=best_row$subsample,
+  colsample_bytree=best_row$colsample_bytree,
+  eval_metric="merror"
+)
+
+xgb_final<-xgb.train(
+  params=best_params,
+  data=dtrain,
+  nrounds=best_row$nrounds,
+  verbose=0
+)
+
+final_preds<-predict(xgb_final,x_test)
+final_acc<-mean(final_preds==y_test)
+
+cat("\nFINAL MODEL ACCURACY:",final_acc,"\n\n")
+
+preds_fac<-factor(final_preds,levels=sort(unique(y_test)))
+y_test_fac<-factor(y_test,levels=sort(unique(y_test)))
+
+cm<-confusionMatrix(preds_fac,y_test_fac)
+
+cat("\nCONFUSION MATRIX (TUNED XGBOOST):\n")
+print(cm)
+
+cat("\nOverall Accuracy:\n")
+print(cm$overall["Accuracy"])
+
+cat("\nPer-Class Metrics:\n")
+print(cm$byClass)
+
+# Path fix: save model within project folder
+model_path<-file.path(MODEL_DIR,"xgb_final_model.rds")
+dir.create(dirname(model_path),recursive=TRUE,showWarnings=FALSE)
+saveRDS(xgb_final,model_path)
+
+cat("Final tuned model saved at:\n",model_path,"\n")
+```
+
+---
+
+# Part 07 – Final Evaluation and Interpretation
+
+This loads the tuned model and evaluates it (confusion matrix + accuracy).  
+It also generates:
+- XGBoost feature importance
+- SHAP visualizations for one class (`class_id <- 0`)
+- predicted vs actual severity maps (lat/long scatter plots)
+
+```{r part07_final_eval}
+## Project EAS-508
+# Team-005
+# Part 07 – Final Evaluation and Interpretation
+# This part evaluates the final model and interprets the results.
+# Predicted accident severity is compared with actual outcomes.
+
+BASE_DIR<-getwd()
+DATA_DIR<-file.path(BASE_DIR,"data_generated")
+MODEL_DIR<-file.path(BASE_DIR,"models")
+
+final_model<-readRDS(file.path(MODEL_DIR,"xgb_final_model.rds"))
+acc<-readRDS(file.path(DATA_DIR,"accidents_processed_features.rds"))
+
+train_features<-c(
+  "hour","month","is_weekend","rush_hour",
+  "temp_bin","vis_low","wind_bin","precip_flag",
+  "has_junction","has_signal","has_crossing",
+  "road_type","region_cluster",
+  "Start_Lat","Start_Lng"
+)
+
+model_df<-acc%>%
+  select(Severity,all_of(train_features))%>%
+  na.omit()
+
+for(col in train_features){
+  x<-model_df[[col]]
+  if(is.factor(x))x<-as.numeric(x)
+  if(is.character(x))x<-as.numeric(as.factor(x))
+  if(is.logical(x))x<-as.numeric(x)
+  model_df[[col]]<-x
+}
+
+set.seed(508)
+idx<-createDataPartition(model_df$Severity,p=0.7,list=FALSE)
+test_df<-model_df[-idx,]
+
+x_test<-as.matrix(test_df%>%select(all_of(train_features)))
+y_test<-as.numeric(test_df$Severity)-1
+
+importance<-xgb.importance(model=final_model)
+xgb.plot.importance(importance)
+title("XGBoost Feature Importance")
+
+raw_shap<-predict(final_model,x_test,predcontrib=TRUE)
+
+n<-nrow(x_test)
+p<-ncol(x_test)
+
+if(is.list(raw_shap)){
+  shap_array<-simplify2array(raw_shap)
+} else {
+  K<-length(unique(y_test))
+  shap_array<-array(raw_shap,dim=c(n,p+1,K))
+}
+
+class_id<-0
+
+shap_values<-shap_array[,1:p,class_id+1]
+shap_values<-as.matrix(shap_values)
+shap_values<-apply(shap_values,2,as.numeric)
+colnames(shap_values)<-colnames(x_test)
+
+sv<-shapviz(shap_values,X=as.data.frame(x_test))
+
+sv_importance(sv)
+sv_importance(sv,kind="beeswarm")
+
+top4<-colnames(x_test)[1:4]
+par(mfrow=c(2,2))
+for(f in top4){
+  sv_dependence(sv,f)
+}
+
+set.seed(508)
+sv_waterfall(sv,row=sample(seq_len(n),1))
+
+pred_class<-predict(final_model,x_test)
+
+cm<-confusionMatrix(
+  factor(pred_class,levels=c(0,1,2,3)),
+  factor(y_test,levels=c(0,1,2,3))
+)
+
+print(cm)
+
+cat("\nFINAL MULTICLASS ACCURACY:",
+    round(cm$overall["Accuracy"],5),"\n")
+
+plot_df<-test_df%>%
+  mutate(pred_class=pred_class,
+         actual_class=y_test)
+
+ggplot(plot_df,aes(Start_Lng,Start_Lat,color=factor(pred_class)))+
+  geom_point(alpha=0.5,size=0.8)+
+  labs(title="Predicted Severity (0–3)")+
+  theme_minimal()
+
+ggplot(plot_df,aes(Start_Lng,Start_Lat,color=factor(actual_class)))+
+  geom_point(alpha=0.5,size=0.8)+
+  labs(title="Actual Severity (0–3)")+
+  theme_minimal()
+```
+
+
